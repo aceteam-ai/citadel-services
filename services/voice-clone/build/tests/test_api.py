@@ -571,6 +571,10 @@ def test_stream_validation_and_info_do_not_enable_unsupported_engine(svc, monkey
     ).status_code == 400
     assert svc.call(
         "POST", "/v1/audio/speech",
+        json={"input": "   ", "stream": True, "response_format": "pcm"},
+    ).status_code == 400
+    assert svc.call(
+        "POST", "/v1/audio/speech",
         json={"input": "Hi", "stream": True, "response_format": "pcm", "word_timestamps": True},
     ).status_code == 400
     monkeypatch.setattr(server, "OMNIVOICE_LICENSE_ACCEPTED", True)

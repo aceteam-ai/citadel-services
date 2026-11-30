@@ -719,6 +719,8 @@ async def speech(req: SpeechRequest, request: Request):
     meta = load_voice(req.voice) if req.voice != "auto" else None
 
     if req.stream:
+        if not req.input.strip():
+            raise HTTPException(status_code=400, detail="streaming input must contain text")
         if req.word_timestamps:
             raise HTTPException(status_code=400, detail="word_timestamps is unavailable for streaming")
         if not engine.streaming or engine.sample_rate is None:
@@ -836,6 +838,9 @@ async def stream_pcm(
                 samples_sent += len(data) // 2
                 yield data
     except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except GeneratorExit:
         status = "cancelled"
         raise
     except Exception:
