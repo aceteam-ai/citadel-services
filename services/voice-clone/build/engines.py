@@ -74,6 +74,8 @@ class Engine:
     supports_instruct = False
     native_speed = False
     native_long_form = False
+    streaming = False
+    sample_rate: int | None = None
     prompt_filename = ""
 
     def __init__(self) -> None:
@@ -139,6 +141,10 @@ class ChatterboxEngine(Engine):
     code_license = "MIT"
     commercial_use = True
     watermark = "perth-implicit"
+    # Chatterbox generates one bounded text piece at a time. It does not expose
+    # a cancellable token-level audio iterator.
+    streaming = True
+    sample_rate = 24000
     prompt_filename = "chatterbox.pt"
 
     def __init__(self) -> None:
