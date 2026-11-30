@@ -54,6 +54,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from contextlib import asynccontextmanager
@@ -791,7 +792,7 @@ async def stream_pcm(
     request: Request, req: SpeechRequest, engine: engines_mod.Engine,
     prompt: str | None, started: float,
 ):
-    """Emit each completed text piece; disconnect prevents subsequent pieces."""
+    """Emit completed pieces and stop the isolated model worker on disconnect."""
     first_audio: float | None = None
     last_audio: float | None = None
     max_gap = 0.0
@@ -802,6 +803,8 @@ async def stream_pcm(
     slots = _slots
     slot_acquired = False
     in_flight: asyncio.Task | None = None
+    generating = False
+    cancel = threading.Event()
     try:
         await slots.acquire()
         slot_acquired = True
@@ -812,9 +815,20 @@ async def stream_pcm(
             native_speed = req.speed if engine.native_speed else 1.0
             synthesis_started = time.monotonic()
             in_flight = asyncio.create_task(asyncio.to_thread(
-                engine.synthesize, piece, prompt, req.instruct, native_speed, req.language
+                engine.synthesize_stream, piece, prompt, req.instruct, native_speed, req.language,
+                cancel,
             ))
-            samples, sr = await asyncio.shield(in_flight)
+            generating = True
+            while True:
+                try:
+                    samples, sr = await asyncio.wait_for(asyncio.shield(in_flight), timeout=0.02)
+                    break
+                except TimeoutError:
+                    if await request.is_disconnected():
+                        status = "cancelled"
+                        engine.cancel_inflight(cancel)
+                        return
+            generating = False
             in_flight = None
             if sr != engine.sample_rate:
                 raise RuntimeError("streaming engine sample rate changed")
@@ -839,9 +853,13 @@ async def stream_pcm(
                 yield data
     except asyncio.CancelledError:
         status = "cancelled"
+        if generating:
+            engine.cancel_inflight(cancel)
         raise
     except GeneratorExit:
         status = "cancelled"
+        if generating:
+            engine.cancel_inflight(cancel)
         raise
     except Exception:
         status = "failed"

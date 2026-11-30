@@ -199,10 +199,12 @@ the final log line reports TTFA, synthesis RTF, and the longest gap between
 emitted audio pieces. Clients must validate the receipt before playing audio.
 
 Chatterbox generates bounded text pieces (default at most 80 characters) and
-the HTTP response sends each piece as soon as it finishes. The model stays
-loaded in the service between requests. A disconnect prevents any later piece
-from starting; the model's current `generate()` call cannot be interrupted.
-This is piece-level streaming, not sample-level generation. OmniVoice reports
+the HTTP response sends each piece as soon as it finishes. Its model stays
+warm in an isolated worker process between requests. A disconnect kills that
+worker even when `generate()` is in progress; the next request starts a new
+worker and must warm the model again. Queued requests are cancelled without
+stopping another request's synthesis. This is piece-level streaming, not
+sample-level generation. OmniVoice reports
 `streaming: false` in `/info` and rejects streaming requests. Requests without
 `stream: true` keep their existing response path.
 

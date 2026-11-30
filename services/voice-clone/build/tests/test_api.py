@@ -11,6 +11,7 @@ import base64
 import importlib.util
 import io
 import json
+import multiprocessing
 import shutil
 import subprocess
 import sys
@@ -598,9 +599,10 @@ def test_stream_reuses_warm_model_and_missing_voice_fails_before_audio(svc):
     assert len(svc.chatter.synth_calls) == 2
 
 
-def test_cancelled_response_keeps_gpu_slot_until_current_piece_finishes(svc, monkeypatch):
+def test_cancelled_response_stops_current_piece_and_releases_gpu_slot(svc, monkeypatch):
     started = threading.Event()
     finish = threading.Event()
+    cancelled = threading.Event()
     original = svc.chatter.synthesize
 
     def slow_synthesize(*args):
@@ -609,6 +611,13 @@ def test_cancelled_response_keeps_gpu_slot_until_current_piece_finishes(svc, mon
         return original(*args)
 
     monkeypatch.setattr(svc.chatter, "synthesize", slow_synthesize)
+
+    def cancel_inflight(cancel):
+        cancel.set()
+        cancelled.set()
+        finish.set()
+
+    monkeypatch.setattr(svc.chatter, "cancel_inflight", cancel_inflight)
 
     class Client:
         async def is_disconnected(self):
@@ -624,8 +633,7 @@ def test_cancelled_response_keeps_gpu_slot_until_current_piece_finishes(svc, mon
         next_piece.cancel()
         with pytest.raises(asyncio.CancelledError):
             await next_piece
-        assert server._slots.locked()
-        finish.set()
+        assert cancelled.is_set()
         for _ in range(100):
             if not server._slots.locked():
                 break
@@ -634,6 +642,87 @@ def test_cancelled_response_keeps_gpu_slot_until_current_piece_finishes(svc, mon
         assert len(svc.chatter.synth_calls) == 1
 
     asyncio.run(exercise())
+
+
+def test_disconnect_interrupts_blocking_generation_before_piece_returns(svc, monkeypatch):
+    started = threading.Event()
+    stopped = threading.Event()
+    original = svc.chatter.synthesize
+
+    def blocked_synthesize(*args):
+        started.set()
+        assert stopped.wait(2)
+        return original(*args)
+
+    monkeypatch.setattr(svc.chatter, "synthesize", blocked_synthesize)
+    def cancel_inflight(cancel):
+        cancel.set()
+        stopped.set()
+
+    monkeypatch.setattr(svc.chatter, "cancel_inflight", cancel_inflight)
+
+    class Client:
+        disconnected = False
+
+        async def is_disconnected(self):
+            return self.disconnected
+
+    async def exercise():
+        client = Client()
+        response = await server.speech(
+            server.SpeechRequest(input="First piece. Second piece.", stream=True, response_format="pcm"),
+            client,
+        )
+        next_piece = asyncio.create_task(anext(response.body_iterator))
+        assert await asyncio.to_thread(started.wait, 1)
+        client.disconnected = True
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(next_piece, 0.2)
+        assert stopped.is_set()
+        assert svc.chatter.synth_calls == []
+
+    asyncio.run(exercise())
+
+
+def test_isolated_chatterbox_worker_is_killed_while_request_is_blocked():
+    ctx = multiprocessing.get_context("fork")
+    parent, child = ctx.Pipe()
+    active = ctx.Event()
+
+    def blocking_worker():
+        child.recv()
+        active.set()
+        threading.Event().wait(10)
+
+    process = ctx.Process(target=blocking_worker, daemon=True)
+    process.start()
+    child.close()
+    engine = engines.ChatterboxEngine()
+    engine._process, engine._conn, engine._loaded = process, parent, True
+    active_cancel = threading.Event()
+    engine._active_cancel = active_cancel
+
+    async def exercise():
+        request = asyncio.create_task(asyncio.to_thread(engine._request, "synthesize", ("text",)))
+        assert await asyncio.to_thread(active.wait, 1)
+        queued_cancel = threading.Event()
+        engine.cancel_inflight(queued_cancel)
+        assert queued_cancel.is_set() and process.is_alive()
+        started = asyncio.get_running_loop().time()
+        engine.cancel_inflight(active_cancel)
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            await asyncio.wait_for(request, 0.2)
+        assert asyncio.get_running_loop().time() - started < 0.2
+        assert not process.is_alive()
+        assert engine._loaded is False
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=1)
+        parent.close()
 
 
 def test_split_for_engine_keeps_every_word_within_the_cap():

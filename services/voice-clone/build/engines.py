@@ -17,6 +17,7 @@ and its tests run on a machine with no torch and no GPU.
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import re
 import threading
@@ -115,6 +116,18 @@ class Engine:
     def needs_transcript(self) -> bool:
         return False
 
+    def synthesize_stream(
+        self, text: str, prompt_path: str | None, instruct: str | None,
+        speed: float, language: str | None, cancel: threading.Event,
+    ) -> tuple[np.ndarray, int]:
+        if cancel.is_set():
+            raise RuntimeError("stream cancelled")
+        return self.synthesize(text, prompt_path, instruct, speed, language)
+
+    def cancel_inflight(self, cancel: threading.Event) -> None:
+        """Mark a queued stream cancelled. Streaming engines also stop active work."""
+        cancel.set()
+
     def _load(self) -> None:
         raise NotImplementedError
 
@@ -125,7 +138,7 @@ class Engine:
         raise NotImplementedError
 
 
-class ChatterboxEngine(Engine):
+class _ChatterboxModelEngine(Engine):
     """Resemble AI Chatterbox (MIT code and weights). The default engine.
 
     Every output passes through Chatterbox's built-in Perth implicit
@@ -141,9 +154,6 @@ class ChatterboxEngine(Engine):
     code_license = "MIT"
     commercial_use = True
     watermark = "perth-implicit"
-    # Chatterbox generates one bounded text piece at a time. It does not expose
-    # a cancellable token-level audio iterator.
-    streaming = True
     sample_rate = 24000
     prompt_filename = "chatterbox.pt"
 
@@ -189,6 +199,130 @@ class ChatterboxEngine(Engine):
             self._model.conds = self._default_conds
         samples = wav.squeeze(0).detach().cpu().numpy().astype("float32")
         return samples, int(self._model.sr)
+
+
+def _chatterbox_worker(conn: Any) -> None:
+    """Own the CUDA context so cancellation can terminate a blocked generate call."""
+    model = _ChatterboxModelEngine()
+    try:
+        model.ensure_loaded()
+        conn.send(("ready", None))
+        while True:
+            operation, args = conn.recv()
+            if operation == "prompt":
+                model.build_prompt(*args)
+                conn.send(("ok", None))
+            elif operation == "synthesize":
+                conn.send(("ok", model.synthesize(*args)))
+            else:
+                raise RuntimeError("unknown voice worker operation")
+    except EOFError:
+        pass
+    except Exception as exc:
+        # Do not forward text, prompt paths, or a traceback to the API process.
+        try:
+            conn.send(("error", type(exc).__name__))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+    finally:
+        conn.close()
+
+
+class ChatterboxEngine(_ChatterboxModelEngine):
+    """Warm isolated model worker; a stream disconnect kills its current call."""
+
+    streaming = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._process: Any = None
+        self._conn: Any = None
+        self._active_cancel: threading.Event | None = None
+        self._state_lock = threading.Lock()
+
+    def ensure_loaded(self) -> None:
+        with self.lock:
+            if self._process is None or not self._process.is_alive():
+                self._loaded = False
+            super().ensure_loaded()
+
+    def _load(self) -> None:
+        if self._process is not None and self._process.is_alive():
+            raise RuntimeError("previous Chatterbox worker is still stopping")
+        if self._conn is not None:
+            self._conn.close()
+        if self._process is not None:
+            self._process.join(timeout=0)
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        process = ctx.Process(target=_chatterbox_worker, args=(child,), daemon=True)
+        process.start()
+        child.close()
+        self._conn, self._process = parent, process
+        if not parent.poll(120):
+            process.kill()
+            process.join(timeout=0.1)
+            raise RuntimeError("Chatterbox worker did not become ready")
+        self._receive()
+
+    def _receive(self) -> Any:
+        try:
+            status, value = self._conn.recv()
+        except (EOFError, OSError) as exc:
+            self._loaded = False
+            raise RuntimeError("Chatterbox worker stopped") from exc
+        if status == "error":
+            self._loaded = False
+            raise RuntimeError(f"Chatterbox worker failed ({value})")
+        return value
+
+    def _request(self, operation: str, args: tuple[Any, ...]) -> Any:
+        try:
+            self._conn.send((operation, args))
+        except (BrokenPipeError, EOFError, OSError) as exc:
+            self._loaded = False
+            raise RuntimeError("Chatterbox worker stopped") from exc
+        return self._receive()
+
+    def _build_prompt(self, ref_wav: str, transcript: str | None, out_path: str) -> None:
+        self._request("prompt", (ref_wav, transcript, out_path))
+
+    def _synthesize(self, text, prompt_path, instruct, speed, language) -> tuple[np.ndarray, int]:
+        return self._request("synthesize", (text, prompt_path, instruct, speed, language))
+
+    def synthesize_stream(
+        self, text: str, prompt_path: str | None, instruct: str | None,
+        speed: float, language: str | None, cancel: threading.Event,
+    ) -> tuple[np.ndarray, int]:
+        with self.lock:
+            if cancel.is_set():
+                raise RuntimeError("stream cancelled")
+            self.ensure_loaded()
+            with self._state_lock:
+                if cancel.is_set():
+                    raise RuntimeError("stream cancelled")
+                self._active_cancel = cancel
+            try:
+                return self._synthesize(text, prompt_path, instruct, speed, language)
+            finally:
+                with self._state_lock:
+                    self._active_cancel = None
+
+    def cancel_inflight(self, cancel: threading.Event) -> None:
+        # No lock: the generation thread holds it while waiting for the worker.
+        # Only the owning stream may kill the worker; queued streams just stop.
+        with self._state_lock:
+            cancel.set()
+            if self._active_cancel is not cancel:
+                return
+            process = self._process
+            if process is not None and process.is_alive():
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                process.join(timeout=0.1)
+            self._loaded = False
 
 
 class OmniVoiceEngine(Engine):
