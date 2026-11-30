@@ -220,7 +220,7 @@ import os
 import time
 import httpx
 
-url = "http://127.0.0.1:8215/v1/audio/speech"
+url = "http://localhost:8215/v1/audio/speech"
 payload = {
     "input": "A short first phrase. A second phrase follows for streaming measurement.",
     "voice": os.environ["VOICE_ID"], "stream": True, "response_format": "pcm",
