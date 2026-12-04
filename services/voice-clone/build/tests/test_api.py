@@ -11,9 +11,11 @@ import base64
 import importlib.util
 import io
 import json
+import multiprocessing
 import shutil
 import subprocess
 import sys
+import threading
 import wave
 from pathlib import Path
 
@@ -81,6 +83,7 @@ class FakeEngine(engines.Engine):
             setattr(self, k, v)
         self.prompt_calls = []
         self.synth_calls = []
+        self.load_calls = 0
 
     def model_version(self):
         return f"{self.name}-test"
@@ -89,7 +92,7 @@ class FakeEngine(engines.Engine):
         return self.name == "omnivoice"
 
     def _load(self):
-        pass
+        self.load_calls += 1
 
     def _build_prompt(self, ref_wav, transcript, out_path):
         with wave.open(ref_wav) as w:
@@ -131,7 +134,10 @@ class FakeAligner:
 
 @pytest.fixture
 def svc(monkeypatch, tmp_path):
-    chatter = FakeEngine("chatterbox", commercial=True, weights_license="MIT", watermark="perth-implicit")
+    chatter = FakeEngine(
+        "chatterbox", commercial=True, weights_license="MIT", watermark="perth-implicit",
+        streaming=True, sample_rate=SR,
+    )
     omni = FakeEngine(
         "omnivoice",
         commercial=False,
@@ -498,6 +504,225 @@ def test_long_input_is_chunked_for_chatterbox(svc, monkeypatch):
     assert r.status_code == 200
     sent = [c["text"] for c in svc.chatter.synth_calls]
     assert len(sent) == 3 and " ".join(sent) == text
+
+
+def test_stream_pcm_has_pre_audio_provenance_and_bounded_pieces(svc, monkeypatch):
+    monkeypatch.setattr(server, "STREAM_CHUNK_CHARS", 32)
+    voice = enroll(svc).json()
+    text = "The first sentence is deliberately long enough to split. Another sentence follows."
+    r = svc.call(
+        "POST", "/v1/audio/speech",
+        json={"input": text, "voice": voice["voice_id"], "stream": True, "response_format": "pcm"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "audio/pcm"
+    assert r.headers["X-Audio-Sample-Rate"] == str(SR)
+    receipt = decoded_receipt(r)
+    assert receipt["engine"] == "chatterbox"
+    assert receipt["voice_id"] == voice["voice_id"]
+    assert receipt["consent"] == voice["consent"]
+    assert receipt["watermark"] == "perth-implicit"
+    assert receipt["duration_pending"] is True
+    assert len(r.content) > 0 and len(r.content) % 2 == 0
+    pieces = [call["text"] for call in svc.chatter.synth_calls]
+    assert len(pieces) >= 3
+    assert all(len(piece) <= 32 for piece in pieces)
+    assert " ".join(pieces).split() == text.split()
+
+
+def test_stream_yields_first_pcm_before_next_piece_and_disconnect_stops(svc, monkeypatch):
+    monkeypatch.setattr(server, "STREAM_CHUNK_CHARS", 20)
+
+    class Client:
+        disconnected = False
+
+        async def is_disconnected(self):
+            return self.disconnected
+
+    async def exercise():
+        client = Client()
+        response = await server.speech(
+            server.SpeechRequest(
+                input="First part of a long sentence with further words.",
+                stream=True, response_format="pcm",
+            ),
+            client,
+        )
+        assert response.headers["X-TTS-Receipt"]
+        assert svc.chatter.synth_calls == []
+        first = await anext(response.body_iterator)
+        assert first and len(svc.chatter.synth_calls) == 1
+        client.disconnected = True
+        with pytest.raises(StopAsyncIteration):
+            await anext(response.body_iterator)
+        assert len(svc.chatter.synth_calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_stream_validation_and_info_do_not_enable_unsupported_engine(svc, monkeypatch):
+    info = svc.call("GET", "/info").json()
+    assert info["streaming_formats"] == ["pcm"]
+    by_name = {item["name"]: item for item in info["engines"]}
+    assert by_name["chatterbox"]["streaming"] is True
+    assert by_name["chatterbox"]["sample_rate"] == SR
+    assert by_name["omnivoice"]["streaming"] is False
+    assert svc.call(
+        "POST", "/v1/audio/speech", json={"input": "Hi", "stream": True}
+    ).status_code == 400
+    assert svc.call(
+        "POST", "/v1/audio/speech",
+        json={"input": "   ", "stream": True, "response_format": "pcm"},
+    ).status_code == 400
+    assert svc.call(
+        "POST", "/v1/audio/speech",
+        json={"input": "Hi", "stream": True, "response_format": "pcm", "word_timestamps": True},
+    ).status_code == 400
+    monkeypatch.setattr(server, "OMNIVOICE_LICENSE_ACCEPTED", True)
+    assert svc.call(
+        "POST", "/v1/audio/speech",
+        json={"input": "Hi", "engine": "omnivoice", "stream": True, "response_format": "pcm"},
+    ).status_code == 400
+    assert svc.chatter.synth_calls == [] and svc.omni.synth_calls == []
+
+
+def test_stream_reuses_warm_model_and_missing_voice_fails_before_audio(svc):
+    payload = {"input": "A short line.", "stream": True, "response_format": "pcm"}
+    for _ in range(2):
+        r = svc.call("POST", "/v1/audio/speech", json=payload)
+        assert r.status_code == 200 and r.content
+    assert svc.chatter.load_calls == 1
+    r = svc.call(
+        "POST", "/v1/audio/speech", json={**payload, "voice": "voice_" + "0" * 24}
+    )
+    assert r.status_code == 404
+    assert len(svc.chatter.synth_calls) == 2
+
+
+def test_cancelled_response_stops_current_piece_and_releases_gpu_slot(svc, monkeypatch):
+    started = threading.Event()
+    finish = threading.Event()
+    cancelled = threading.Event()
+    original = svc.chatter.synthesize
+
+    def slow_synthesize(*args):
+        started.set()
+        assert finish.wait(2)
+        return original(*args)
+
+    monkeypatch.setattr(svc.chatter, "synthesize", slow_synthesize)
+
+    def cancel_inflight(cancel):
+        cancel.set()
+        cancelled.set()
+        finish.set()
+
+    monkeypatch.setattr(svc.chatter, "cancel_inflight", cancel_inflight)
+
+    class Client:
+        async def is_disconnected(self):
+            return False
+
+    async def exercise():
+        response = await server.speech(
+            server.SpeechRequest(input="First piece. Second piece.", stream=True, response_format="pcm"),
+            Client(),
+        )
+        next_piece = asyncio.create_task(anext(response.body_iterator))
+        assert await asyncio.to_thread(started.wait, 1)
+        next_piece.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await next_piece
+        assert cancelled.is_set()
+        for _ in range(100):
+            if not server._slots.locked():
+                break
+            await asyncio.sleep(0.01)
+        assert not server._slots.locked()
+        assert len(svc.chatter.synth_calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_disconnect_interrupts_blocking_generation_before_piece_returns(svc, monkeypatch):
+    started = threading.Event()
+    stopped = threading.Event()
+    original = svc.chatter.synthesize
+
+    def blocked_synthesize(*args):
+        started.set()
+        assert stopped.wait(2)
+        return original(*args)
+
+    monkeypatch.setattr(svc.chatter, "synthesize", blocked_synthesize)
+    def cancel_inflight(cancel):
+        cancel.set()
+        stopped.set()
+
+    monkeypatch.setattr(svc.chatter, "cancel_inflight", cancel_inflight)
+
+    class Client:
+        disconnected = False
+
+        async def is_disconnected(self):
+            return self.disconnected
+
+    async def exercise():
+        client = Client()
+        response = await server.speech(
+            server.SpeechRequest(input="First piece. Second piece.", stream=True, response_format="pcm"),
+            client,
+        )
+        next_piece = asyncio.create_task(anext(response.body_iterator))
+        assert await asyncio.to_thread(started.wait, 1)
+        client.disconnected = True
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(next_piece, 0.2)
+        assert stopped.is_set()
+        assert svc.chatter.synth_calls == []
+
+    asyncio.run(exercise())
+
+
+def test_isolated_chatterbox_worker_is_killed_while_request_is_blocked():
+    ctx = multiprocessing.get_context("fork")
+    parent, child = ctx.Pipe()
+    active = ctx.Event()
+
+    def blocking_worker():
+        child.recv()
+        active.set()
+        threading.Event().wait(10)
+
+    process = ctx.Process(target=blocking_worker, daemon=True)
+    process.start()
+    child.close()
+    engine = engines.ChatterboxEngine()
+    engine._process, engine._conn, engine._loaded = process, parent, True
+    active_cancel = threading.Event()
+    engine._active_cancel = active_cancel
+
+    async def exercise():
+        request = asyncio.create_task(asyncio.to_thread(engine._request, "synthesize", ("text",)))
+        assert await asyncio.to_thread(active.wait, 1)
+        queued_cancel = threading.Event()
+        engine.cancel_inflight(queued_cancel)
+        assert queued_cancel.is_set() and process.is_alive()
+        started = asyncio.get_running_loop().time()
+        engine.cancel_inflight(active_cancel)
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            await asyncio.wait_for(request, 0.2)
+        assert asyncio.get_running_loop().time() - started < 0.2
+        assert not process.is_alive()
+        assert engine._loaded is False
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=1)
+        parent.close()
 
 
 def test_split_for_engine_keeps_every_word_within_the_cap():
