@@ -18,9 +18,9 @@ no GPU, no network and no writable filesystem at runtime.
 
 ```bash
 docker compose up -d --build
-curl -s localhost:8080/health
+curl -s localhost:8220/health
 curl -s --data-binary @noisy.wav -H 'Content-Type: audio/wav' \
-  localhost:8080/v1/audio/denoise -o clean.wav
+  localhost:8220/v1/audio/denoise -o clean.wav
 ```
 
 ## API
@@ -45,7 +45,7 @@ Other formats (mp3, opus, 48 kHz) need conversion first, for example
 | `DENOISE_SLOTS` | `2` | Concurrent requests; extra requests get `429`. |
 | `DENOISE_MAX_SECONDS` | `600` | Longest audio per request. |
 | `DENOISE_THREADS_PER_REQUEST` | `1` | CPU threads one request may use. |
-| `CITADEL_DENOISE_HOST_PORT` | `8080` | Loopback host port (citadel sets 8220). |
+| `CITADEL_DENOISE_HOST_PORT` | `8220` | Loopback host port. |
 
 ## Performance
 

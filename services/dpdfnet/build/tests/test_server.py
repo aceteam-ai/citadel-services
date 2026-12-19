@@ -102,3 +102,13 @@ def test_busy_returns_429(client, monkeypatch):
 def test_not_loaded_returns_503(monkeypatch):
     monkeypatch.setattr(server, "_engine", None)
     assert TestClient(server.app).post("/v1/audio/denoise", content=wav()).status_code == 503
+
+
+def test_output_length_is_exact(client, monkeypatch):
+    class LongEngine:
+        def enhance(self, audio, sample_rate, output_sample_rate):
+            return np.zeros(len(audio) * output_sample_rate // sample_rate + 1, dtype=np.float32)
+
+    monkeypatch.setattr(server, "_engine", LongEngine())
+    r = client.post("/v1/audio/denoise?output_sample_rate=8000", content=wav(rate=16000))
+    assert read(r.content) == (8000, 1, 4000)

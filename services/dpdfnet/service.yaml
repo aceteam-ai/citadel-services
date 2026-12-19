@@ -15,7 +15,7 @@ version: "0.1.0"
 description: >-
   DPDFNet speech denoising (Ceva DPDFNet baseline, Apache-2.0): removes
   background noise and competing voices from 8 or 16 kHz speech. CPU only,
-  about 15x real time per core for one file; no GPU and no model download at
+  about 45x real time per core for one stream; no GPU and no model download at
   start.
 category: media
 author: AceTeam
@@ -24,6 +24,7 @@ homepage: https://github.com/ceva-ip/DPDFNet
 
 requires:
   gpu: false
+  # Built and tested on amd64 only so far; the deps publish arm64 wheels.
   arch: [amd64, arm64]
 
 ports:

@@ -6,7 +6,8 @@ POST /v1/audio/denoise  body: a 16-bit PCM WAV (mono or stereo, 8 or 16 kHz).
                         input rate.
 GET  /health            {"status", "model_loaded", "model", "slots"}
 
-The model runs in 100 ms steps, so memory stays flat however long the file is.
+The model runs in 100 ms steps. Request and response audio are buffered in
+memory, so memory grows with length up to the DENOISE_MAX_SECONDS cap.
 DENOISE_SLOTS bounds concurrent requests; DENOISE_MAX_SECONDS bounds one
 request's audio length.
 """
@@ -115,6 +116,8 @@ async def denoise(request: Request, output_sample_rate: int | None = Query(None)
         clean = await run_in_threadpool(_engine.enhance, audio, rate, out_rate)
     finally:
         _slots.release()
+    # The library's 16k->8k path can return one extra sample; keep length exact.
+    clean = clean[: len(audio) * out_rate // rate]
     return Response(encode_wav(clean, out_rate), media_type="audio/wav")
 
 

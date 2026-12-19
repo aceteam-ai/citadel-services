@@ -7,7 +7,8 @@
 # Host port: the container serves :8080. citadel publishes it on host 8220 via
 # CITADEL_DENOISE_HOST_PORT (next free slot after sanotts's 8219 in
 # citadel-cli's services/ports.go 8200 block; registering it there is a
-# follow-up). A standalone `docker compose up` defaults the host publish to 8080.
+# follow-up). A standalone `docker compose up` uses the same 8220 default, so
+# both paths agree.
 #
 # Loopback only (127.0.0.1): the service has no auth of its own, so only
 # processes on this node may call it.
@@ -18,7 +19,7 @@ services:
       context: ./build
     container_name: citadel-dpdfnet
     ports:
-      - "127.0.0.1:${CITADEL_DENOISE_HOST_PORT:-8080}:8080"
+      - "127.0.0.1:${CITADEL_DENOISE_HOST_PORT:-8220}:8080"
     environment:
       - PORT=8080
       - DENOISE_SLOTS=${DENOISE_SLOTS:-2}
