@@ -1,0 +1,42 @@
+# Catalog compose for DPDFNet speech denoising (Ceva DPDFNet baseline,
+# Apache-2.0, served through the fast-dpdfnet batched CPU runtime).
+#
+# CPU only, no model download at start: the optimized model is baked into the
+# image at build time (see build/Dockerfile).
+#
+# Host port: the container serves :8080. citadel publishes it on host 8220 via
+# CITADEL_DENOISE_HOST_PORT (next free slot after sanotts's 8219 in
+# citadel-cli's services/ports.go 8200 block; registering it there is a
+# follow-up). A standalone `docker compose up` defaults the host publish to 8080.
+#
+# Loopback only (127.0.0.1): the service has no auth of its own, so only
+# processes on this node may call it.
+services:
+  dpdfnet:
+    image: ghcr.io/aceteam-ai/dpdfnet-service:latest
+    build:
+      context: ./build
+    container_name: citadel-dpdfnet
+    ports:
+      - "127.0.0.1:${CITADEL_DENOISE_HOST_PORT:-8080}:8080"
+    environment:
+      - PORT=8080
+      - DENOISE_SLOTS=${DENOISE_SLOTS:-2}
+      - DENOISE_MAX_SECONDS=${DENOISE_MAX_SECONDS:-600}
+      - DENOISE_THREADS_PER_REQUEST=${DENOISE_THREADS_PER_REQUEST:-1}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,json,sys; d=json.load(urllib.request.urlopen('http://localhost:8080/health')); sys.exit(0 if d.get('model_loaded') else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
