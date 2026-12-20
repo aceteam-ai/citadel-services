@@ -93,3 +93,9 @@ services:
     gpu: required
     description: "Voice-cloning TTS: Chatterbox (MIT, default, watermarked) + opt-in OmniVoice (CC-BY-NC weights, voice design); consent-gated enrollment, OpenAI-compatible speech, word timestamps, per-item receipts (#28)"
     tags: [tts, text-to-speech, voice-cloning, voice-design, chatterbox, omnivoice, audio, openai-compatible, watermark, gpu]
+  - name: dpdfnet
+    version: "0.1.0"
+    category: media
+    gpu: "no"
+    description: "DPDFNet speech denoising (Ceva DPDFNet baseline via the fast-dpdfnet CPU runtime): removes background noise and competing voices from 8/16 kHz speech, WAV in, WAV out"
+    tags: [denoise, noise-suppression, speech-enhancement, audio, dpdfnet, onnx, cpu]

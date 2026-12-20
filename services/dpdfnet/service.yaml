@@ -1,0 +1,75 @@
+# Citadel module manifest for DPDFNet speech denoising.
+#
+# Removes background noise and competing voices from speech recordings
+# (8 or 16 kHz WAV in, WAV out). Model: Ceva DPDFNet baseline (Apache-2.0).
+# Runtime: fast-dpdfnet (Apache-2.0), a batched CPU runtime for the same model
+# with FP32 output equal to upstream. Standalone for now: no citadel job type
+# calls it yet.
+#
+# Host port: the container serves :8080; citadel publishes it on host 8220 via
+# CITADEL_DENOISE_HOST_PORT (follow-up in citadel-cli services/ports.go).
+# Published to 127.0.0.1 only (compose.yml): the service has no auth.
+schema_version: 2
+name: dpdfnet
+version: "0.1.0"
+description: >-
+  DPDFNet speech denoising (Ceva DPDFNet baseline, Apache-2.0): removes
+  background noise and competing voices from 8 or 16 kHz speech. CPU only,
+  about 45x real time per core for one stream; no GPU and no model download at
+  start.
+category: media
+author: AceTeam
+license: Apache-2.0
+homepage: https://github.com/ceva-ip/DPDFNet
+
+requires:
+  gpu: false
+  # Built and tested on amd64 only so far; the deps publish arm64 wheels.
+  arch: [amd64, arm64]
+
+ports:
+  - host: 8220
+    container: 8080
+    protocol: tcp
+    description: >-
+      Denoise HTTP API, loopback only (POST /v1/audio/denoise with a WAV body,
+      GET /health)
+
+config:
+  - name: DENOISE_SLOTS
+    description: >-
+      Concurrent denoise requests. Requests beyond this get 429 with
+      Retry-After rather than queueing.
+    default: 2
+    required: false
+  - name: DENOISE_MAX_SECONDS
+    description: >-
+      Longest audio accepted in one request, in seconds. Longer input gets 413;
+      split it client-side.
+    default: 600
+    required: false
+  - name: DENOISE_THREADS_PER_REQUEST
+    description: CPU threads one request may use.
+    default: 1
+    required: false
+
+health_check:
+  endpoint: /health
+  port: 8220
+  interval: "30s"
+  timeout: "10s"
+  retries: 5
+
+node_tags:
+  - engine:denoise
+  - denoise:dpdfnet
+  - model:dpdfnet-baseline
+
+tags:
+  - denoise
+  - noise-suppression
+  - speech-enhancement
+  - audio
+  - dpdfnet
+  - onnx
+  - cpu
