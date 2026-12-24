@@ -150,6 +150,7 @@ curl -s http://127.0.0.1:8215/v1/audio/speech \
 | `language` | none | OmniVoice language name or code (`"en"`, `"English"`) |
 | `speed` | `1.0` | 0.5 to 2.0. OmniVoice natively; Chatterbox via pitch-preserving ffmpeg `atempo` |
 | `response_format` | `mp3` | `mp3`, `opus` (Ogg/Opus) or `wav` |
+| `stream` | `false` | Set `true` with `response_format: "pcm"` for chunked 16-bit mono PCM (Chatterbox only) |
 | `word_timestamps` | `false` | Returns JSON instead of audio bytes (see below) |
 | `model` | none | Accepted and ignored, for OpenAI clients |
 
@@ -184,6 +185,68 @@ The full receipt (also the `receipt` field of the JSON response):
   "instruct": null, "chars": 23, "seconds": 2.84, "format": "mp3", "speed": 1.0,
   "render_seconds": 3.1, "cache_hit": false, "created_at": "2026-10-08T12:01:00+00:00"
 }
+```
+
+### Streaming PCM and warm latency check
+
+`{"input":"...","voice":"voice_...","stream":true,"response_format":"pcm"}`
+returns `audio/pcm` as little-endian signed 16-bit mono samples. The response
+headers include `X-Audio-Sample-Rate: 24000`, `X-Audio-Channels: 1`, and the
+usual `X-TTS-Receipt`. The provenance and consent receipt is in the headers
+before the first PCM bytes. Because the final duration is not known yet, the
+stream receipt has `duration_pending: true` and the duration headers are zero;
+the final log line reports TTFA, synthesis RTF, and the longest gap between
+emitted audio pieces. Clients must validate the receipt before playing audio.
+
+Chatterbox generates bounded text pieces (default at most 80 characters) and
+the HTTP response sends each piece as soon as it finishes. Its model stays
+warm in an isolated worker process between requests. A disconnect kills that
+worker even when `generate()` is in progress; the next request starts a new
+worker and must warm the model again. Queued requests are cancelled without
+stopping another request's synthesis. This is piece-level streaming, not
+sample-level generation. OmniVoice reports
+`streaming: false` in `/info` and rejects streaming requests. Requests without
+`stream: true` keep their existing response path.
+
+For a warm-sidecar measurement, first wait for `/health` to report
+`model_loaded: true` and use a consented enrolled voice. Run the following on
+the same host as the service, discarding the first pass. It records first PCM
+arrival, inter-piece gaps, and client-observed RTF without printing the receipt
+or consent record. The server log has synthesis-only RTF. Compare native
+measurements with the issue's TTFA, RTF, gap, and cancellation targets; the
+unit tests do not establish those device-specific targets.
+
+```bash
+VOICE_ID=voice_... python3 - <<'PY'
+import os
+import time
+import httpx
+
+url = "http://localhost:8215/v1/audio/speech"
+payload = {
+    "input": "A short first phrase. A second phrase follows for streaming measurement.",
+    "voice": os.environ["VOICE_ID"], "stream": True, "response_format": "pcm",
+}
+for run in range(2):
+    start = time.perf_counter()
+    arrivals = []
+    sample_bytes = 0
+    with httpx.stream("POST", url, json=payload, timeout=None) as response:
+        response.raise_for_status()
+        assert response.headers.get("X-TTS-Receipt")
+        rate = int(response.headers["X-Audio-Sample-Rate"])
+        for chunk in response.iter_raw():
+            if chunk:
+                arrivals.append(time.perf_counter())
+                sample_bytes += len(chunk)
+    audio_seconds = sample_bytes / 2 / rate
+    if run:
+        print({
+            "ttfa_s": round(arrivals[0] - start, 3) if arrivals else None,
+            "client_rtf": round((time.perf_counter() - start) / audio_seconds, 3),
+            "max_arrival_gap_s": round(max((b - a for a, b in zip(arrivals, arrivals[1:])), default=0), 3),
+        })
+PY
 ```
 
 ### Word timestamps
@@ -240,6 +303,7 @@ commercial use), formats, limits and current/peak GPU memory.
 | `VOICE_CLONE_DEFAULT_ENGINE` | `chatterbox` | Engine when a request omits `engine` |
 | `VOICE_CLONE_DEFAULT_FORMAT` | `mp3` | |
 | `VOICE_CLONE_MAX_INPUT_CHARS` | `2000` | Over-cap requests get `413` |
+| `VOICE_CLONE_STREAM_CHUNK_CHARS` | `80` | Maximum text characters per streamed Chatterbox synthesis piece |
 | `VOICE_CLONE_PRELOAD` | `true` | Load the default engine at startup |
 | `VOICE_CLONE_ASR_MODEL` | `openai/whisper-large-v3-turbo` | Transcript-less enrollment (OmniVoice) |
 | `OMNIVOICE_MODEL` | `k2-fsa/OmniVoice` | |

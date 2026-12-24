@@ -54,6 +54,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from contextlib import asynccontextmanager
@@ -61,7 +62,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import engines as engines_mod
@@ -87,6 +88,7 @@ MP3_BITRATE = os.environ.get("VOICE_CLONE_MP3_BITRATE", "64k")
 # Chatterbox generates at most ~40 s per call; longer input is split on
 # sentence boundaries into chunks of at most this many characters.
 CHUNK_CHARS = int(os.environ.get("VOICE_CLONE_CHUNK_CHARS", "300"))
+STREAM_CHUNK_CHARS = max(1, int(os.environ.get("VOICE_CLONE_STREAM_CHUNK_CHARS", "80")))
 REF_SAMPLE_RATE = 24000
 
 
@@ -248,6 +250,27 @@ def split_for_engine(text: str, max_chars: int) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+def split_for_stream(text: str, max_chars: int) -> list[str]:
+    """Bound streaming synthesis pieces without changing the whole-clip path."""
+    pieces: list[str] = []
+    for sentence in _SENTENCE_END.split(text.strip()):
+        current = ""
+        for word in sentence.split():
+            while len(word) > max_chars:
+                if current:
+                    pieces.append(current)
+                    current = ""
+                pieces.append(word[:max_chars])
+                word = word[max_chars:]
+            if current and len(current) + 1 + len(word) > max_chars:
+                pieces.append(current)
+                current = ""
+            current = f"{current} {word}".strip()
+        if current:
+            pieces.append(current)
+    return pieces
 
 
 def render(
@@ -570,6 +593,7 @@ async def info() -> dict:
         "default_engine": DEFAULT_ENGINE,
         "default_format": DEFAULT_FORMAT,
         "formats": list(FORMAT_MIME),
+        "streaming_formats": ["pcm"],
         "capacity": {"slots": TTS_SLOTS, "max_input_chars": MAX_INPUT_CHARS},
         "reference_audio_seconds": {"min": REF_MIN_SECONDS, "max": REF_MAX_SECONDS},
         "engines": [
@@ -583,6 +607,8 @@ async def info() -> dict:
                 "loaded": e.is_loaded(),
                 "watermark": e.watermark,
                 "supports_instruct": e.supports_instruct,
+                "streaming": e.streaming,
+                "sample_rate": e.sample_rate,
             }
             for e in ENGINES.values()
         ],
@@ -665,16 +691,20 @@ class SpeechRequest(BaseModel):
     response_format: str = DEFAULT_FORMAT
     speed: float = Field(1.0, ge=0.5, le=2.0)
     word_timestamps: bool = False
+    stream: bool = False
     model: str | None = None
 
     model_config = {"protected_namespaces": ()}
 
 
 @app.post("/v1/audio/speech")
-async def speech(req: SpeechRequest):
+async def speech(req: SpeechRequest, request: Request):
+    started = time.monotonic()
     engine = get_engine(req.engine)
     fmt = req.response_format
-    if fmt not in FORMAT_MIME:
+    if req.stream and fmt != "pcm":
+        raise HTTPException(status_code=400, detail="streaming requires response_format='pcm'")
+    if not req.stream and fmt not in FORMAT_MIME:
         raise HTTPException(status_code=400, detail=f"unsupported format '{fmt}'; one of {list(FORMAT_MIME)}")
     if len(req.input) > MAX_INPUT_CHARS:
         raise HTTPException(
@@ -688,6 +718,35 @@ async def speech(req: SpeechRequest):
             status_code=400, detail="instruct designs a new voice; send voice='auto' with it"
         )
     meta = load_voice(req.voice) if req.voice != "auto" else None
+
+    if req.stream:
+        if not req.input.strip():
+            raise HTTPException(status_code=400, detail="streaming input must contain text")
+        if req.word_timestamps:
+            raise HTTPException(status_code=400, detail="word_timestamps is unavailable for streaming")
+        if not engine.streaming or engine.sample_rate is None:
+            raise HTTPException(status_code=400, detail=f"engine '{engine.name}' cannot stream PCM")
+        assert _slots is not None
+        # Finish all fallible consent/prompt and model setup before sending 200
+        # and its provenance headers. The engine singleton remains warm.
+        async with _slots:
+            prompt = await asyncio.to_thread(ensure_prompt, meta, engine) if meta else None
+            await asyncio.to_thread(engine.ensure_loaded)
+        receipt = build_receipt(
+            engine=engine, text=req.input, voice=req.voice, meta=meta, fmt="pcm",
+            seconds=0.0, speed=req.speed, instruct=req.instruct,
+            render_seconds=0.0, words=None, unaligned=None,
+        )
+        receipt["duration_pending"] = True
+        headers = receipt_headers(receipt)
+        headers["X-Audio-Sample-Rate"] = str(engine.sample_rate)
+        headers["X-Audio-Channels"] = "1"
+        headers["X-Audio-Format"] = "s16le"
+        headers["X-TTS-Duration-Pending"] = "1"
+        return StreamingResponse(
+            stream_pcm(request, req, engine, prompt, started),
+            media_type="audio/pcm", headers=headers,
+        )
 
     assert _slots is not None
     async with _slots:
@@ -727,6 +786,105 @@ async def speech(req: SpeechRequest):
             headers=headers,
         )
     return Response(content=data, media_type=FORMAT_MIME[fmt], headers=headers)
+
+
+async def stream_pcm(
+    request: Request, req: SpeechRequest, engine: engines_mod.Engine,
+    prompt: str | None, started: float,
+):
+    """Emit completed pieces and stop the isolated model worker on disconnect."""
+    first_audio: float | None = None
+    last_audio: float | None = None
+    max_gap = 0.0
+    synthesis_seconds = 0.0
+    samples_sent = 0
+    status = "complete"
+    assert _slots is not None
+    slots = _slots
+    slot_acquired = False
+    in_flight: asyncio.Task | None = None
+    generating = False
+    cancel = threading.Event()
+    try:
+        await slots.acquire()
+        slot_acquired = True
+        for piece in split_for_stream(req.input, STREAM_CHUNK_CHARS):
+            if await request.is_disconnected():
+                status = "cancelled"
+                return
+            native_speed = req.speed if engine.native_speed else 1.0
+            synthesis_started = time.monotonic()
+            in_flight = asyncio.create_task(asyncio.to_thread(
+                engine.synthesize_stream, piece, prompt, req.instruct, native_speed, req.language,
+                cancel,
+            ))
+            generating = True
+            while True:
+                try:
+                    samples, sr = await asyncio.wait_for(asyncio.shield(in_flight), timeout=0.02)
+                    break
+                except TimeoutError:
+                    if await request.is_disconnected():
+                        status = "cancelled"
+                        engine.cancel_inflight(cancel)
+                        return
+            generating = False
+            in_flight = None
+            if sr != engine.sample_rate:
+                raise RuntimeError("streaming engine sample rate changed")
+            samples = np.asarray(samples, dtype="float32").reshape(-1)
+            if not engine.native_speed:
+                in_flight = asyncio.create_task(asyncio.to_thread(apply_tempo, samples, sr, req.speed))
+                samples = await asyncio.shield(in_flight)
+                in_flight = None
+            synthesis_seconds += time.monotonic() - synthesis_started
+            if await request.is_disconnected():
+                status = "cancelled"
+                return
+            data = _pcm16(samples)
+            if data:
+                now = time.monotonic()
+                if first_audio is None:
+                    first_audio = now
+                if last_audio is not None:
+                    max_gap = max(max_gap, now - last_audio)
+                last_audio = now
+                samples_sent += len(data) // 2
+                yield data
+    except asyncio.CancelledError:
+        status = "cancelled"
+        if generating:
+            engine.cancel_inflight(cancel)
+        raise
+    except GeneratorExit:
+        status = "cancelled"
+        if generating:
+            engine.cancel_inflight(cancel)
+        raise
+    except Exception:
+        status = "failed"
+        raise
+    finally:
+        if slot_acquired:
+            if in_flight is not None and not in_flight.done():
+                # The response is gone, but the blocking model call still owns
+                # GPU capacity until this one piece finishes.
+                def release_after_piece(task: asyncio.Task) -> None:
+                    try:
+                        task.exception()  # consume a late failure without logging text
+                    except asyncio.CancelledError:
+                        pass
+                    slots.release()
+
+                in_flight.add_done_callback(release_after_piece)
+            else:
+                slots.release()
+        duration = samples_sent / engine.sample_rate if engine.sample_rate else 0.0
+        logger.info(
+            "speech stream status=%s ttfa_seconds=%s rtf=%s max_chunk_gap_seconds=%.3f",
+            status, round(first_audio - started, 3) if first_audio else "none",
+            round(synthesis_seconds / duration, 3) if duration else "none", max_gap,
+        )
 
 
 if __name__ == "__main__":
