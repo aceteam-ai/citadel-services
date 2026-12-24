@@ -19,6 +19,7 @@ Service catalog for [Citadel](https://github.com/aceteam-ai/citadel-cli) nodes. 
 | [paw-compile](services/paw-compile/) | inference | required | Self-hosted Program-as-Weights compile server (avra-m3/program-as-weights-server, MIT): compiles a spec into a runnable program (LoRA adapter + interpreter) on your own node; unmodified `programasweights` SDK works via `PAW_API_URL` |
 | [voice-clone](services/voice-clone/) | inference | required | Voice-cloning TTS: Chatterbox (MIT, default, watermarked) plus opt-in OmniVoice (CC-BY-NC weights, voice design); consent-gated enrollment, OpenAI-compatible speech, word timestamps, per-item receipts |
 | [dpdfnet](services/dpdfnet/) | media | no | DPDFNet speech denoising (Ceva DPDFNet baseline, fast-dpdfnet CPU runtime): removes background noise and competing voices from 8/16 kHz speech, WAV in, WAV out |
+| [gpu-workspace](services/gpu-workspace/) | dev | required | GPU workspace for training with your own code: CUDA, PyTorch, JupyterLab with a browser terminal, key-only SSH; non-root, loopback only, one data volume |
 
 [^host]: `wechat` is **host-provisioned** on a Windows VM (WeChatFerry DLL injection), not a Docker Compose stack. It has no `compose.yml` and is **not** installable via `citadel service catalog install`; the catalog entry exists for discoverability. See [services/wechat/](services/wechat/) for provisioning.
 
