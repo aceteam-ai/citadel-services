@@ -99,3 +99,9 @@ services:
     gpu: "no"
     description: "DPDFNet speech denoising (Ceva DPDFNet baseline via the fast-dpdfnet CPU runtime): removes background noise and competing voices from 8/16 kHz speech, WAV in, WAV out"
     tags: [denoise, noise-suppression, speech-enhancement, audio, dpdfnet, onnx, cpu]
+  - name: gpu-workspace
+    version: "0.1.0"
+    category: dev
+    gpu: required
+    description: "GPU workspace for training with your own code: CUDA, PyTorch, JupyterLab with a browser terminal, key-only SSH; non-root, loopback only, one data volume"
+    tags: [gpu, workspace, training, pytorch, cuda, jupyter, jupyterlab, ssh, dev]

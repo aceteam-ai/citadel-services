@@ -1,0 +1,69 @@
+# Catalog compose for the GPU workspace: CUDA + PyTorch + JupyterLab (with its
+# browser terminal) + an optional key-only sshd, for training with your own
+# code on your own or a shared node.
+#
+# Non-root: the image runs everything as the `workspace` user (uid 1000), the
+# root filesystem is read-only, all capabilities are dropped and
+# no-new-privileges is set. sshd runs as that same user, so it can only log
+# that user in.
+#
+# Loopback only: both publishes bind the host's 127.0.0.1. Jupyter needs the
+# JUPYTER_TOKEN; SSH needs a key listed in SSH_AUTHORIZED_KEYS (no passwords,
+# no root). With no keys configured, sshd does not start.
+#
+# Host ports: Jupyter :8888 on host 8221 (CITADEL_GPU_WORKSPACE_HOST_PORT) and
+# SSH :2222 on host 8222 (CITADEL_GPU_WORKSPACE_SSH_HOST_PORT), the next free
+# slots after dpdfnet's 8220. Registering them in citadel-cli's
+# services/ports.go is a follow-up.
+#
+# Data: one named volume at /workspace, which is also $HOME, so code,
+# checkpoints, `pip install` packages and the SSH host key survive restarts
+# and image upgrades. A named volume (not a host path) so Docker seeds it with
+# the workspace user's ownership.
+services:
+  gpu-workspace:
+    image: ghcr.io/aceteam-ai/gpu-workspace:latest
+    build:
+      context: ./build
+    container_name: citadel-gpu-workspace
+    ports:
+      - "127.0.0.1:${CITADEL_GPU_WORKSPACE_HOST_PORT:-8221}:8888"
+      - "127.0.0.1:${CITADEL_GPU_WORKSPACE_SSH_HOST_PORT:-8222}:2222"
+    environment:
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:?set JUPYTER_TOKEN to a random secret}
+      - SSH_AUTHORIZED_KEYS=${SSH_AUTHORIZED_KEYS:-}
+    volumes:
+      - workspace:/workspace
+    tmpfs:
+      - /tmp:mode=1777
+      - /run/workspace:uid=1000,gid=1000,mode=0700
+    # PyTorch DataLoader workers share batches through /dev/shm; Docker's
+    # 64 MB default breaks multi-worker loading.
+    shm_size: "${GPU_WORKSPACE_SHM_SIZE:-8g}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8888/api').status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  workspace:
+    name: citadel-gpu-workspace

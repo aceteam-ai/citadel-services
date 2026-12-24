@@ -1,0 +1,38 @@
+# sshd for the GPU workspace. It runs as the unprivileged workspace user, so
+# only that user can log in and privilege separation is off by construction.
+#
+# The entrypoint fills in nothing here: the port, keys and paths are fixed,
+# and authorized keys come only from SSH_AUTHORIZED_KEYS in the workspace
+# config (written to /run/workspace on every start, never kept on the volume).
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /workspace/.gpu-workspace/ssh/ssh_host_ed25519_key
+PidFile /run/workspace/sshd.pid
+AuthorizedKeysFile /run/workspace/authorized_keys
+StrictModes yes
+
+# Key-only auth, no root.
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+HostbasedAuthentication no
+AuthenticationMethods publickey
+PermitRootLogin no
+AllowUsers workspace
+UsePAM no
+MaxAuthTries 3
+LoginGraceTime 30
+
+# Local forwarding lets a user reach TensorBoard or similar inside the
+# workspace. Nothing is exposed on the node side.
+AllowTcpForwarding local
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+AllowAgentForwarding no
+PermitUserEnvironment no
+PrintMotd no
+
+Subsystem sftp internal-sftp
+LogLevel INFO

@@ -1,0 +1,81 @@
+# Citadel module manifest for the GPU workspace.
+#
+# A training workspace on your own or a shared node: CUDA, PyTorch, JupyterLab
+# with its browser terminal, and an optional key-only sshd. Everything runs as
+# an unprivileged user; data lives on one volume mounted at /workspace.
+#
+# Host ports: Jupyter on 8221 (CITADEL_GPU_WORKSPACE_HOST_PORT) and SSH on 8222
+# (CITADEL_GPU_WORKSPACE_SSH_HOST_PORT), both published to 127.0.0.1 only
+# (compose.yml). Registering them in citadel-cli services/ports.go is a
+# follow-up.
+schema_version: 2
+name: gpu-workspace
+version: "0.1.0"
+description: >-
+  GPU workspace for training with your own code: CUDA 12.8, PyTorch,
+  JupyterLab with a browser terminal, and key-only SSH. Runs as a non-root
+  user, serves loopback only, keeps its data on one volume.
+category: dev
+author: AceTeam
+license: Apache-2.0
+homepage: https://github.com/aceteam-ai/citadel-services/tree/main/services/gpu-workspace
+
+requires:
+  gpu: true
+  vram_min_gb: 8
+  arch: [amd64]
+
+ports:
+  - host: 8221
+    container: 8888
+    protocol: tcp
+    description: JupyterLab and its browser terminal, loopback only, token auth
+  - host: 8222
+    container: 2222
+    protocol: tcp
+    description: SSH (and scp/sftp), loopback only, public key auth only
+
+config:
+  - name: JUPYTER_TOKEN
+    description: >-
+      Token for JupyterLab (at least 16 characters). The node mints one when
+      none is supplied; the workspace refuses to start without it.
+    required: true
+    generate: secret
+  - name: SSH_AUTHORIZED_KEYS
+    description: >-
+      Public keys allowed to log in over SSH, one per line (ssh-ed25519,
+      ssh-rsa, ecdsa, or security key types; no key options). Rewritten on
+      every start, so removing a key here revokes it. Empty turns SSH off.
+    default: ""
+    required: false
+  - name: GPU_WORKSPACE_SHM_SIZE
+    description: Shared memory for PyTorch DataLoader workers.
+    default: 8g
+    required: false
+
+health_check:
+  endpoint: /api
+  port: 8221
+  interval: "30s"
+  timeout: "10s"
+  retries: 5
+
+volumes:
+  - name: workspace
+    host: citadel-gpu-workspace
+    container: /workspace
+    description: >-
+      Named Docker volume holding all workspace data: code, datasets,
+      checkpoints, user-installed packages and the SSH host key.
+
+tags:
+  - gpu
+  - workspace
+  - training
+  - pytorch
+  - cuda
+  - jupyter
+  - jupyterlab
+  - ssh
+  - dev
